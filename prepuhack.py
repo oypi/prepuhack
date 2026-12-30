@@ -189,34 +189,134 @@ def find_by_regex(data, pattern):
     return m.start() if m else None
 
 
-def find_function_by_string_xref(data, anchor_string, search_back, prologue_patterns):
-    image_base = 0x180000000
-    str_offset = data.find(anchor_string)
-    if str_offset == -1:
+def _parse_pe_sections(data):
+    """Return (image_base, sections) for a PE file using only stdlib."""
+    if len(data) < 0x40 or data[:2] != b'MZ':
+        return None, []
+    pe_off = struct.unpack_from('<I', data, 0x3c)[0]
+    if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b'PE\x00\x00':
+        return None, []
+    num_sections = struct.unpack_from('<H', data, pe_off + 6)[0]
+    opt_size = struct.unpack_from('<H', data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    if opt_size < 32 or opt_off + opt_size > len(data):
+        return None, []
+    magic = struct.unpack_from('<H', data, opt_off)[0]
+    if magic == 0x20b:
+        image_base = struct.unpack_from('<Q', data, opt_off + 24)[0]
+    else:
+        image_base = struct.unpack_from('<I', data, opt_off + 28)[0]
+    sec_off = opt_off + opt_size
+    sections = []
+    for i in range(num_sections):
+        entry = sec_off + i * 40
+        if entry + 40 > len(data):
+            break
+        name = data[entry:entry + 8].rstrip(b'\x00').decode('ascii', 'ignore')
+        vsize, vaddr, rsize, raw = struct.unpack_from('<IIII', data, entry + 8)
+        sections.append({
+            'name': name,
+            'vaddr': vaddr,
+            'vsize': vsize,
+            'raw': raw,
+            'rsize': rsize,
+        })
+    return image_base, sections
+
+
+def _get_text_range(data):
+    image_base, sections = _parse_pe_sections(data)
+    if image_base is None:
+        return None, 0, len(data), 0
+    for sec in sections:
+        if sec['name'] == '.text':
+            start = sec['raw']
+            end = min(len(data), sec['raw'] + max(sec['vsize'], sec['rsize']))
+            return image_base, start, end, sec['vaddr']
+    return image_base, 0, len(data), 0
+
+
+def _file_offset_to_va(data, offset):
+    image_base, sections = _parse_pe_sections(data)
+    if image_base is None:
         return None
-    str_va = image_base + str_offset
-    text_end = min(len(data), 0x534000)
-    for off in range(0, text_end - 7):
-        if data[off] == 0x48 and data[off + 1] == 0x8d:
-            modrm = data[off + 2]
-            if (modrm & 0x07) == 5:
-                disp = struct.unpack('<i', data[off + 3:off + 7])[0]
-                target = image_base + off + 7 + disp
-                if target == str_va:
-                    for back in range(off, max(0, off - search_back), -1):
-                        for pat in prologue_patterns:
-                            if pat.match(data[back:back + 20]):
-                                return back
+    for sec in sections:
+        if sec['raw'] <= offset < sec['raw'] + max(sec['vsize'], sec['rsize']):
+            return image_base + sec['vaddr'] + (offset - sec['raw'])
     return None
 
 
+def _rva_to_file_offset(data, rva):
+    image_base, sections = _parse_pe_sections(data)
+    if image_base is None:
+        return None
+    for sec in sections:
+        if sec['vaddr'] <= rva < sec['vaddr'] + max(sec['vsize'], sec['rsize']):
+            return sec['raw'] + (rva - sec['vaddr'])
+    return None
+
+
+def _pdata_function_start(data, va):
+    image_base, sections = _parse_pe_sections(data)
+    if image_base is None:
+        return None
+    pdata = next((s for s in sections if s['name'] == '.pdata'), None)
+    if not pdata:
+        return None
+    rva = va - image_base
+    entry_off = pdata['raw']
+    count = min(pdata['vsize'], pdata['rsize']) // 12
+    lo, hi = 0, count
+    while lo < hi:
+        mid = (lo + hi) // 2
+        begin, end, _ = struct.unpack_from('<III', data, entry_off + mid * 12)
+        if rva < begin:
+            hi = mid
+        elif rva >= end:
+            lo = mid + 1
+        else:
+            return _rva_to_file_offset(data, begin)
+    return None
+
+
+def find_function_by_string_xref(data, anchor_string, search_back, prologue_patterns):
+    image_base, text_start, text_end, text_vaddr = _get_text_range(data)
+    if image_base is None:
+        return None
+    search_pos = 0
+    while True:
+        str_offset = data.find(anchor_string, search_pos)
+        if str_offset == -1:
+            return None
+        search_pos = str_offset + 1
+        str_va = _file_offset_to_va(data, str_offset)
+        if str_va is None:
+            continue
+        for off in range(text_start, text_end - 7):
+            if data[off] in (0x48, 0x4c) and data[off + 1] == 0x8d:
+                modrm = data[off + 2]
+                if (modrm & 0xc7) == 0x05:
+                    disp = struct.unpack('<i', data[off + 3:off + 7])[0]
+                    ins_va = image_base + text_vaddr + (off - text_start)
+                    target = ins_va + 7 + disp
+                    if target == str_va:
+                        fn_start = _pdata_function_start(data, ins_va)
+                        if fn_start is not None:
+                            return fn_start
+                        for back in range(off, max(text_start, off - search_back), -1):
+                            for pat in prologue_patterns:
+                                if pat.match(data[back:back + 20]):
+                                    return back
+
+
 def find_by_unique_constant(data, constant_bytes, search_back, prologue_patterns):
-    text_end = min(len(data), 0x534000)
-    matches = [m.start() for m in re.finditer(re.escape(constant_bytes), data) if m.start() < text_end]
+    _, text_start, text_end, _ = _get_text_range(data)
+    matches = [m.start() for m in re.finditer(re.escape(constant_bytes), data)
+               if text_start <= m.start() < text_end]
     if not matches:
         return None
     for off in matches:
-        for back in range(off, max(0, off - search_back), -1):
+        for back in range(off, max(text_start, off - search_back), -1):
             for pat in prologue_patterns:
                 if pat.match(data[back:back + 20]):
                     return back
@@ -261,6 +361,10 @@ def find_all_targets(data):
     print("\n[2/4] JSON_SIGNATURE_CHECK")
     results["JSON_SIG"] = _try_strategies("JSON_SIG", [
         ("primary_regex", lambda: find_by_regex(data,
+            re.compile(rb'\x55\x41\x56\x56\x57\x53\x48(?:\x81|\x83)\xEC.{1,8}'
+                        rb'\x48\x8D(?:\x6C|\xAC)\x24.{1,8}'
+                        rb'\x48\xC7\x45.{5,16}\x0F\x84.{4}\x4C\x89\xC7', re.DOTALL))),
+        ("legacy_regex", lambda: find_by_regex(data,
             re.compile(rb'\x55\x41\x56\x56\x57\x53\x48\x83\xEC.\x48\x8D\x6C\x24.'
                         rb'\x48\xC7\x45.........\x0F\x84....\x4C\x89\xC7', re.DOTALL))),
         ("near_sig_invalid", lambda: find_function_by_string_xref(data,
@@ -268,8 +372,9 @@ def find_all_targets(data):
         ("near_pubkey_load", lambda: find_function_by_string_xref(data,
             b'failed to load public key from memory\x00', 0x300, PROLOGUES)),
         ("relaxed_regex", lambda: find_by_regex(data,
-            re.compile(rb'\x55\x41\x56\x56\x57\x53\x48\x83\xEC.\x48\x8D\x6C\x24.'
-                        rb'\x48\xC7\x45.{5,15}\x0F\x84', re.DOTALL))),
+            re.compile(rb'\x55\x41\x56\x56\x57\x53\x48(?:\x81|\x83)\xEC.{1,8}'
+                        rb'\x48\x8D(?:\x6C|\xAC)\x24.{1,8}'
+                        rb'\x48\xC7\x45.{5,16}\x48\x83\x39\x00\x0F\x84', re.DOTALL))),
     ], RET_TRUE)
 
     print("\n[3/4] KEY_BYPASS")
